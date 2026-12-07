@@ -105,7 +105,7 @@ function world(on: any, helper: Partial<Helper> = {}): Helper {
     } else if (command === 'png') {
       reply = { ok: true, path: '/cache/abc.box.png' }
     } else if (command === 'scan') {
-      reply = { ok: true, images: [{ ...STORED, args: 'inline=1' }, { ...STORED, args: 'inline=1' }] }
+      reply = { ok: true, images: [{ ...STORED, args: 'inline=1' }, { ...STORED, path: '/cache/def.png', args: 'inline=1' }] }
     } else if (command === 'cells') {
       const count = Number(value('--columns')) * Number(value('--rows'))
       const words = new Uint32Array(count * 3)
@@ -213,6 +213,17 @@ describe('a Bash result that printed an image', () => {
 
     // The first draw (an attempt and its retry), then the one redraw it asked for.
     expect(helper.calls.filter(([command]) => command === 'inspect')).toHaveLength(4)
+  })
+
+  test('a row drawn again asks the helper for its box only once', async ($, on) => {
+    mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
+    const helper = world(on)
+    engineRow(on)
+    await mountRow($, bash(image()))
+    const again = await $.ui.mount({ plugin: 'inline-images', surface: 'terminal', component: 'ToolResult', props: bash(image()), requestId: 'row-2', viewport: VIEWPORT })
+
+    expect(await again.find({ type: 'Raster' })).toBeDefined()
+    expect(helper.calls.filter(([command]) => command === 'cells')).toHaveLength(1)
   })
 
   test('an errored row is left alone', async ($, on) => {
@@ -330,6 +341,59 @@ describe('large outputs', () => {
 
     expect(await ui.findAll({ type: 'Raster' })).toHaveLength(2)
     expect(helper.calls.filter(([command]) => command === 'scan')).toHaveLength(2)
+  })
+})
+
+// Claude Code 2.1.337 on draws the row from the text the model was handed: the
+// image data is already cut out by the mod's own session.append.
+describe('a row drawn from the stripped output', () => {
+  const note = (key: string) => `[inline image: earth.jpg, 70 B, data left out; the user sees a preview if their terminal can draw it; kept as ${key}]`
+
+  test('reads the images kept under the key its note names', async ($, on) => {
+    mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
+    const helper = world(on)
+    const rows = engineRow(on)
+    const ui = await mountRow($, bash(note('0123456789abcdef')))
+
+    expect(await ui.findAll({ type: 'Raster' })).toHaveLength(2)
+    expect(helper.calls.filter(([command]) => command === 'scan')).toEqual([['scan', '--stash', '0123456789abcdef']])
+    expect(rows[0]).toEqual({ stdout: note('0123456789abcdef'), stderr: '' })
+  })
+
+  test('in a folded group too', async ($, on) => {
+    mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
+    world(on)
+    engineRow(on)
+    const ui = await $.ui.mount({
+      plugin: 'inline-images',
+      surface: 'terminal',
+      component: 'ToolGroup',
+      props: { calls: [bash(note('0123456789abcdef'))], isExpanded: false },
+      requestId: 'group-1',
+      viewport: VIEWPORT,
+    })
+
+    expect(await ui.findAll({ type: 'Raster' })).toHaveLength(2)
+  })
+
+  test('a cut output reads the file the tool saved', async ($, on) => {
+    mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
+    const helper = world(on)
+    engineRow(on)
+    const stripped = '<persisted-output>\nPreview (first 2KB):\n[inline image data left out here; the user sees a preview if their terminal can draw it]'
+    const ui = await mountRow($, bash(stripped, { persistedOutputPath: '/tmp/out.txt' }))
+
+    expect(await ui.findAll({ type: 'Raster' })).toHaveLength(2)
+    expect(helper.calls.filter(([command]) => command === 'scan')).toEqual([['scan', '/tmp/out.txt']])
+  })
+
+  test('a note without a key, from an older session, draws nothing and costs nothing', async ($, on) => {
+    const helper = world(on)
+    engineRow(on)
+    const ui = await mountRow($, bash('[inline image: earth.jpg, 70 B, data left out; the user sees a preview if their terminal can draw it]'))
+
+    expect(await ui.find({ type: 'Raster' })).toBeUndefined()
+    expect(helper.calls).toEqual([])
   })
 })
 

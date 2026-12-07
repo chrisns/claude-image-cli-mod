@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import { cleanName, extract, hasImageSequence, parseDimension, unwrapTmux } from '../hooks/osc1337.ts'
-import { stripBlocks } from '../hooks/model.ts'
+import { blockTexts, keptKeys, stripBlocks } from '../hooks/model.ts'
 
 const ESC = '\u001b'
 const BEL = '\u0007'
@@ -158,6 +158,21 @@ describe('stripBlocks', () => {
     const content = result('plain output')
 
     expect(stripBlocks(content)).toBe(content)
+  })
+
+  test('each note names the key the images were kept under, and the key reads back', () => {
+    const text = `${whole('inline=1')} and ${whole(`name=${NAME};inline=1`)}`
+    const [block] = stripBlocks(result(text), seen => (seen === text ? '0123456789abcdef' : undefined))
+    const stripped = block?.content as string
+
+    expect(stripped).toContain('the user sees a preview if their terminal can draw it; kept as 0123456789abcdef]')
+    expect(stripped).not.toContain(PNG)
+    expect(keptKeys(stripped)).toEqual(['0123456789abcdef'])
+  })
+
+  test('the texts of a result are what it rewrites', () => {
+    expect(blockTexts(result([{ type: 'text', text: 'a' }, { type: 'image' }]))).toEqual(['a'])
+    expect(blockTexts([...result('b'), { type: 'text', text: 'not a result' }])).toEqual(['b'])
   })
 })
 

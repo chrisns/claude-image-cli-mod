@@ -46,13 +46,34 @@ class Sequence(unittest.TestCase):
 
 class Watcher(unittest.TestCase):
     def test_a_draw_remembers_its_rectangle_and_replaces_an_older_one(self):
-        class Fake:
-            drawn = [(0, 0, 2, 2), (10, 0, 1, 1)]
+        class Fake(wezterm_overlay.Pane):
+            pass
 
-        watcher = wezterm_overlay.WeztermWatcher(Fake(), iterm_overlay.Overlays(), lambda delay=0: None)
+        pane = Fake("1")
+        pane.drawn = [(0, 0, 2, 2), (10, 0, 1, 1)]
+        watcher = wezterm_overlay.WeztermWatcher(pane, iterm_overlay.Overlays(), lambda delay=0: None)
         watcher.encode(1, 1, 3, 3, b"x")
 
-        self.assertEqual(Fake.drawn, [(10, 0, 1, 1), (1, 1, 3, 3)])
+        self.assertEqual(pane.drawn, [(10, 0, 1, 1), (1, 1, 3, 3)])
+
+    def test_an_image_carries_the_rows_it_goes_on_as_they_were_read(self):
+        pane = wezterm_overlay.Pane("1")
+        pane.text = "zero\none \u28ff\ntwo"
+        watcher = wezterm_overlay.WeztermWatcher(pane, iterm_overlay.Overlays(), lambda delay=0: None)
+        post = watcher.encode(1, 0, 3, 3, b"x")
+
+        self.assertEqual(post.expect, [(1, "one \u28ff"), (2, "two"), (3, "")])
+        self.assertEqual(post.encode(), "3\n1\tone \u28ff\n2\ttwo\n3\t\n".encode() + post.data)
+
+    def test_no_wait_for_a_still_screen_when_the_wezterm_side_checks_rows(self):
+        pane = wezterm_overlay.Pane("1")
+        watcher = wezterm_overlay.WeztermWatcher(pane, iterm_overlay.Overlays(), lambda delay=0: None)
+        watcher.screen_changed()
+        now = time.monotonic()
+
+        self.assertGreater(watcher.wait_needed(now, now), 0)
+        pane.checks = True
+        self.assertEqual(watcher.wait_needed(now, now), 0)
 
 
 class Inbox(unittest.TestCase):
@@ -81,6 +102,30 @@ class Inbox(unittest.TestCase):
 
             self.assertEqual(names, ["7-0000000000000002.osc", "7-0000000000000010.osc"])
             self.assertEqual(open(os.path.join(path, names[1]), "rb").read(), b"ten")
+
+    def test_the_version_of_the_wezterm_side_follows_its_heartbeat(self):
+        with tempfile.TemporaryDirectory() as path:
+            self.assertEqual(wezterm_overlay.side_version(path), 1)
+            wezterm_overlay.post_text(os.path.join(path, "alive"), "1796645000")
+            self.assertEqual(wezterm_overlay.side_version(path), 1)
+            wezterm_overlay.post_text(os.path.join(path, "alive"), "1796645000 2")
+            self.assertEqual(wezterm_overlay.side_version(path), 2)
+
+    def test_a_side_that_checks_gets_a_draw_file_and_an_older_one_the_bare_sequence(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as path:
+            pane = wezterm_overlay.Pane("5", inbox=path)
+            post = wezterm_overlay.Post(b"\x1b]1337;File=x\x07", [(0, "box")])
+
+            asyncio.run(pane.async_inject(post))
+            pane.checks = True
+            asyncio.run(pane.async_inject(post))
+            names = sorted(os.listdir(path))
+
+            self.assertEqual([name.rsplit(".", 1)[1] for name in names], ["osc", "draw"])
+            self.assertEqual(open(os.path.join(path, names[0]), "rb").read(), post.data)
+            self.assertEqual(open(os.path.join(path, names[1]), "rb").read(), b"1\n0\tbox\n" + post.data)
 
     def test_waits_while_a_posted_image_is_in_the_inbox(self):
         with tempfile.TemporaryDirectory() as path:

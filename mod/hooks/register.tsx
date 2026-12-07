@@ -2,7 +2,7 @@ import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import { DEFAULT_CELL, fit, type Cell } from './layout.ts'
 import { limitDiagrams, MERMAID_GUIDE, mermaidKind, splitMermaid } from './mermaid.ts'
-import { stripBlocks } from './model.ts'
+import { blockTexts, keptKeys, SHOWN_CUT, stripBlocks } from './model.ts'
 import { baseName, extract, hasImageSequence, parseArguments, type InlineHead } from './osc1337.ts'
 import {
   caption,
@@ -101,8 +101,28 @@ function sourcesOf(output: unknown, tool?: string): Source[] {
   const files: Source[] = [...deliveredImages(output).map(file => ({ file })), ...deliveredModels(output).map(model => ({ model }))]
   const text = outputText(output)
 
-  return text !== undefined && hasImageSequence(text) ? [...files, { text, saved: savedPath(output) }] : files
+  if (text === undefined) {
+    return files
+  }
+
+  if (hasImageSequence(text)) {
+    return [...files, { text, saved: savedPath(output) }]
+  }
+
+  // Claude Code draws the row from the text the model was handed, without the
+  // image data (2.1.337 on): the images come from the whole output the tool saved,
+  // or from the copy that the helper's `stash` kept under the key in each note.
+  const saved = savedPath(output)
+
+  if (saved !== undefined && text.includes(SHOWN_CUT)) {
+    return [...files, { text, saved }]
+  }
+
+  return [...files, ...keptKeys(text).map(key => ({ text, saved: `${STASH}${key}` }))]
 }
+
+// A `saved` that names images kept by the helper's `stash`, not a file.
+const STASH = 'stash:'
 
 /** The output with its image data cut out, as the row shows it; `shown` counts what is drawn. */
 function strippedOutput(output: unknown, shown?: number): unknown {
@@ -278,10 +298,36 @@ function play($: EngineInterface, requestId: string, key: string, frames: Frame[
   $.clock.after(frames[0]?.duration ?? 100, step)
 }
 
+/**
+ * Run the helper. A process that a hook starts is killed when the hook is aborted,
+ * and Claude Code aborts a row's render hook each time it draws the row again:
+ * while a reply streams in, many times a second. A box that took longer than that
+ * to render was started again and again, and drawn only once the screen went
+ * still. So a run that was killed runs once more from a timer, which lets it finish,
+ * and the row is drawn again with its answer (the callers cache it).
+ */
+async function runHelper($: EngineInterface, argv: string[], init: { stdin?: string; timeoutMs: number }) {
+  try {
+    return await $.process.run(argv, init)
+  } catch {
+    const ran = await new Promise<Awaited<ReturnType<EngineInterface['process']['run']>>>((resolve, reject) => {
+      $.clock.after(0, () => $.process.run(argv, init).then(resolve, reject))
+    })
+
+    $.ui.invalidate('ui.render')
+    return ran
+  }
+}
+
+// The helper's answers for a box (its cells, its PNG, its frames), by the arguments:
+// a row is drawn again many times, and each answer is the same.
+const boxes = new Lru<string, Promise<unknown>>(64)
+
 /** The images of a saved output, read once until a picture of it fails. */
 function scanSaved($: EngineInterface, options: Options, saved: string): Promise<Scanned> {
   return remember(scans, saved, async () => {
-    const ran = await $.process.run([options.python, options.helper, 'scan', saved], { timeoutMs: 60000 })
+    const target = saved.startsWith(STASH) ? ['--stash', saved.slice(STASH.length)] : [saved]
+    const ran = await runHelper($, [options.python, options.helper, 'scan', ...target], { timeoutMs: 60000 })
 
     return parseReply<Scanned>(ran.stdout, ran.stderr, ran.exitCode)
   })
@@ -302,10 +348,11 @@ async function previews($: EngineInterface, e: RenderInput, settings: Settings, 
   const startedAt = await $.clock.now()
 
   const run = async <T,>(args: string[], stdin?: string): Promise<T> => {
-    const ran = await $.process.run([options.python, options.helper, ...args], { stdin, timeoutMs: 60000 })
+    const ran = await runHelper($, [options.python, options.helper, ...args], { stdin, timeoutMs: 60000 })
 
     return parseReply<T>(ran.stdout, ran.stderr, ran.exitCode)
   }
+  const boxAnswer = <T,>(args: string[]): Promise<T> => remember(boxes, JSON.stringify(args), () => run<T>(args)) as Promise<T>
 
   const found: Pic[] = []
   // Models still being drawn: a line each, and the row is drawn again when they are ready.
@@ -532,7 +579,7 @@ async function previews($: EngineInterface, e: RenderInput, settings: Settings, 
         }
 
         const extra = kind === 'cells' ? ['--palette', String(options.palette)] : []
-        const found = await run<{ frames: Frame[]; loop?: number }>(['frames', stored.path, '--as', kind, ...size, ...extra]).catch(
+        const found = await boxAnswer<{ frames: Frame[]; loop?: number }>(['frames', stored.path, '--as', kind, ...size, ...extra]).catch(
           () => undefined,
         )
 
@@ -550,14 +597,14 @@ async function previews($: EngineInterface, e: RenderInput, settings: Settings, 
       const drawn = isPixels ? (
         <Image
           key={`inline-image-${index}`}
-          source={{ file: (await run<{ path: string }>(['png', stored.path, ...size])).path, format: 'png' }}
+          source={{ file: (await boxAnswer<{ path: string }>(['png', stored.path, ...size])).path, format: 'png' }}
           columns={box.columns}
           rows={box.rows}
           alt={label(pic, stored)}
         />
       ) : (
         await (async () => {
-          const { cells } = await run<{ cells: string }>([
+          const { cells } = await boxAnswer<{ cells: string }>([
             'cells',
             stored.path,
             ...size,
@@ -933,17 +980,39 @@ export const register: Register = (on, settings) => {
     }
   })
 
-  // What the model reads. The transcript keeps the whole output, so the preview
-  // can be drawn again after a resume.
-  on('session.append', { door: 'tool-result' }, ($, e, next) => {
+  // What the model reads, and (2.1.337 on) what the transcript keeps and the row is
+  // drawn from. So the images are kept first, only their sequences, by the helper's
+  // `stash`, and each note names its key: the row, and a resume, draw them from there.
+  on('session.append', { door: 'tool-result' }, async ($, e, next) => {
     if (!hidesFromModel) {
       return next(e)
     }
 
-    const content = stripBlocks(e.message.content)
+    const keys = new Map<string, string>()
+    const options = readOptions(settings, $.plugin.root)
+
+    for (const text of blockTexts(e.message.content)) {
+      if (keys.has(text) || !hasImageSequence(text)) {
+        continue
+      }
+
+      const kept = await $.process
+        .run([options.python, options.helper, 'stash'], { stdin: text, timeoutMs: 30000 })
+        .then(ran => parseReply<{ key: string | null }>(ran.stdout, ran.stderr, ran.exitCode).key)
+        .catch(problem => {
+          $.ui.log(`inline-images: images not kept for the preview: ${reasonOf(problem)}`, { to: 'debug' })
+          return null
+        })
+
+      if (kept !== null) {
+        keys.set(text, kept)
+      }
+    }
+
+    const content = stripBlocks(e.message.content, text => keys.get(text))
 
     return next(content === e.message.content ? e : { ...e, message: { ...e.message, content: [...content] } })
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => (next.called ? next(e) : next({ ...e, message: { ...e.message, content: [...stripBlocks(e.message.content)] } })))
 
   // A click on a preview: open the file in the system's own viewer (Preview on macOS).
   on('ui.message', async ($, e, next) => {

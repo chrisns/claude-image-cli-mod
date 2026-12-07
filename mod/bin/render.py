@@ -843,11 +843,64 @@ MAX_SCANNED = 512 * 1024 * 1024
 MAX_IMAGES = 16
 
 
+STASH_KEY = re.compile(r"[0-9a-f]{16}")
+
+
+def stash_path(key):
+    if not STASH_KEY.fullmatch(key or ""):
+        fail("not a stash key")
+
+    return os.path.join(cache_dir(), "stash", key + ".seq")
+
+
+def image_sequences(text):
+    """Only the image sequences of a text, in order: what a scan reads, and nothing else."""
+    if TMUX_START in text:
+        text = TMUX.sub(lambda match: match.group(1).replace(b"\x1b\x1b", ESC_BYTE), text)
+
+    return b"".join(match.group(0) for match in SEQUENCE.finditer(text))
+
+
+def command_stash(arguments):
+    """Keep the images of a tool output, the text on stdin, for the previews.
+
+    The model is handed the output without its image data, and Claude Code keeps
+    that form in the transcript and draws the row from it: the previews read the
+    images from here instead. Only the image sequences are kept, never the rest
+    of the output, under a key made from them.
+    """
+    sequences = image_sequences(sys.stdin.buffer.read())
+
+    if not sequences:
+        print(json.dumps({"ok": True, "key": None}))
+        return
+
+    if len(sequences) > MAX_SCANNED:
+        fail("the images are too large to keep")
+
+    key = hashlib.sha256(sequences).hexdigest()[:16]
+    path = stash_path(key)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+
+    if os.path.isfile(path) and os.path.getsize(path) == len(sequences):
+        os.utime(path)
+    else:
+        write_atomic(path, sequences)
+
+    print(json.dumps({"ok": True, "key": key}))
+
+
 def command_scan(arguments):
     """The images of a saved output. The mod's own parser reads the arguments."""
     prune(cache_dir())
 
-    if not os.path.isfile(arguments.path) or os.path.getsize(arguments.path) > MAX_SCANNED:
+    if arguments.stash:
+        arguments.path = stash_path(arguments.stash)
+
+        with contextlib.suppress(OSError):
+            os.utime(arguments.path)  # in use: a prune keeps it
+
+    if not arguments.path or not os.path.isfile(arguments.path) or os.path.getsize(arguments.path) > MAX_SCANNED:
         fail("the saved output is missing or too large")
 
     with open(arguments.path, "rb") as handle:
@@ -1633,8 +1686,11 @@ def main():
     commands.add_parser("cell").set_defaults(run=command_cell)
 
     scan = commands.add_parser("scan")
-    scan.add_argument("path")
+    scan.add_argument("path", nargs="?")
+    scan.add_argument("--stash", help="scan the images kept under this key by `stash`")
     scan.set_defaults(run=command_scan)
+
+    commands.add_parser("stash", help="keep the image sequences of the text on stdin").set_defaults(run=command_stash)
 
     cells = commands.add_parser("cells")
     cells.add_argument("path")

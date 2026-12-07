@@ -308,6 +308,49 @@ class Cases:
         self.assertEqual(reply["images"][0]["args"], "inline=1;name=YS5wbmc=")
         self.assertEqual(os.path.basename(reply["images"][0]["named"]), "a.png")
 
+    def test_stash_keeps_only_the_images_and_scan_reads_them_back(self):
+        data = png_base64(10, 10, (0, 0, 255, 255))
+        esc, bel = "\x1b", "\x07"
+        text = f"token=hunter2\n{esc}]1337;File=inline=1;name=YS5wbmc=:{data}{bel}\nmore output\n"
+
+        code, kept = self.helper("stash", stdin=text)
+        self.assertEqual(code, 0, kept)
+        path = os.path.join(os.environ[render.CACHE_VARIABLE], "stash", kept["key"] + ".seq")
+
+        with open(path, "rb") as handle:
+            stored = handle.read()
+
+        self.assertNotIn(b"hunter2", stored)
+        self.assertNotIn(b"more output", stored)
+        self.assertEqual(os.stat(path).st_mode & 0o077, 0)
+
+        code, reply = self.helper("scan", "--stash", kept["key"])
+        self.assertEqual(code, 0, reply)
+        self.assertEqual([(image["width"], image["args"]) for image in reply["images"]], [(10, "inline=1;name=YS5wbmc=")])
+
+    def test_a_prune_keeps_stashed_images_longer_than_the_rest(self):
+        folder = tempfile.mkdtemp(dir=WORK.name)
+        os.makedirs(os.path.join(folder, "stash"))
+        old = time.time() - 3 * 24 * 60 * 60
+
+        for name in ("picture.png", os.path.join("stash", "0123456789abcdef.seq")):
+            path = os.path.join(folder, name)
+            open(path, "w").close()
+            os.utime(path, (old, old))
+
+        render.prune(folder)
+        self.assertFalse(os.path.exists(os.path.join(folder, "picture.png")))
+        self.assertTrue(os.path.exists(os.path.join(folder, "stash", "0123456789abcdef.seq")))
+
+    def test_stash_of_a_text_without_images_keeps_nothing(self):
+        code, kept = self.helper("stash", stdin="plain output")
+        self.assertEqual((code, kept["key"]), (0, None))
+
+    def test_scan_refuses_a_stash_key_that_is_a_path(self):
+        code, reply = self.helper("scan", "--stash", "../../etc/passwd")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(reply["ok"])
+
     def test_the_tmux_pattern_is_quick_on_a_hostile_output(self):
         size = 5 * 1024 * 1024
         hostile = (

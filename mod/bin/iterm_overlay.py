@@ -625,6 +625,9 @@ class Watcher:
         if first > last or first_row < 0 or last_row >= screen.number_of_lines or column + columns > width:
             return
 
+        if box not in self.seen:
+            debug("box %s seen at screen row %d" % (marker, top + first))
+
         wait = self.wait_needed(now, self.seen.setdefault(box, now))
 
         if wait > 0:

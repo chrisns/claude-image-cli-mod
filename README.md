@@ -184,7 +184,8 @@ Change the options in the config menu of Claude Code, or under `pluginConfigs` i
 5. A transparent click layer ([`mod/hooks/click.tsx`](mod/hooks/click.tsx)) lies over each picture. A click opens the picture.
 6. A `prompt.compose` hook adds a short guide to Claude's system prompt: a ```` ```mermaid ```` block becomes a picture, and this is the Wardley map syntax. `render.py mermaid` draws each block with `mmdc` and caches the picture by its source.
 7. When Claude calls `show_model`, `render.py model` draws the four views with [`mod/bin/model3d.py`](mod/bin/model3d.py). The tool returns the picture to Claude, and the row draws it like any other image.
-8. A `session.append` hook removes the image data from what the model reads. The transcript keeps the whole output, so the preview comes back when you resume a session.
+8. A `session.append` hook removes the image data from what the model reads. From Claude Code 2.1.337 the transcript, and the row on screen, keep only that stripped text. So the hook first has `render.py stash` keep the image sequences (nothing else of the output) in the cache, and each note names their key. The row draws the pictures from there, also after a resume, until the cache prunes them a day after their last use.
+9. The helper's answers for a box are cached for a few minutes, so a row drawn again starts no process. Claude Code kills a render hook's process when it draws the row again, and while a reply streams in that happens many times a second.
 
 ### Real pixels in iTerm2
 
@@ -218,15 +219,15 @@ WezTerm does not draw kitty Unicode placeholders either, so the mod uses the sam
    require('inline_images').apply(config)
    ```
 
-2. [`mod/bin/wezterm_overlay.py`](mod/bin/wezterm_overlay.py) starts with the session. The Lua file writes the pane's screen text to a file for it (`pane:get_lines_as_text`), and the overlay finds the boxes there by their markers. It does not use `wezterm cli get-text`: that call sends every image in the pane with the text, and polling it stalls WezTerm.
-3. It puts each image, as one escape sequence, in `~/.local/state/inline-images/wezterm` (a folder only you can open). The Lua file hands it to `pane:inject_output`.
+2. [`mod/bin/wezterm_overlay.py`](mod/bin/wezterm_overlay.py) starts with the session. The Lua file writes the pane's screen text to a file for it, row by row, and the overlay finds the boxes there by their markers. It does not use `wezterm cli get-text`: that call sends every image in the pane with the text, and polling it stalls WezTerm.
+3. It puts each image, as one escape sequence, in `~/.local/state/inline-images/wezterm` (a folder only you can open), with the screen rows it was placed against. The Lua file reads those rows again and, if they are unchanged, hands the image to `pane:inject_output` in the same step. So the overlay draws as soon as a box shows: it does not wait for the screen to stand still, and an image never lands on rows that moved. (Lua from before 0.8.0 gets the bare sequence, and the overlay waits as before. Update the copy next to your `wezterm.lua`.)
 
 <details>
 <summary>Why not write to the pane's tty?</summary>
 
 - Bytes that another process writes to the tty mix with Claude Code's own output. A large image then breaks in the middle, and its base64 shows as text. `inject_output` runs inside WezTerm, between whole actions of Claude Code's output.
 - `inject_output` does not repaint the window, so the Lua file changes the window's right status to one or two spaces after each image, and WezTerm repaints. A right status of your own is overwritten until your next `update-status`.
-- The Lua file works on WezTerm's `update-status` event, so images show within one `status_update_interval`. It sets 250 ms unless your config sets a value first. Timers do not work here: WezTerm loads the config again often, and a timer started then fires late or never.
+- The Lua file works on WezTerm's `update-status` event. An image takes about two ticks: one to hand the overlay the screen, one to draw what it sends back. The Lua file sets `status_update_interval` to 100 ms unless your config sets a value first. WezTerm fires `update-status` only after a repaint, so the Lua file forces one on every tick while a watched screen changes or an image waits, and about once a second otherwise: a forced repaint costs more than the tick. Reading the screens costs CPU for each pane that runs Claude Code: with many such panes, a longer interval saves CPU and draws a little later. Timers cannot drive the ticks: WezTerm loads the config again often, and a timer started then fires late or never.
 - WezTerm draws only a single `File=` sequence; it ignores `MultipartFile`.
 - The screen text cannot tell an image cell from a text cell: WezTerm draws an image over the text in its cells. So the overlay erases the cells before it draws the image. A blank cell where it drew is an image cell; a glyph there means Claude Code painted the cell again.
 

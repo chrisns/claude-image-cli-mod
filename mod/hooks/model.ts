@@ -2,10 +2,43 @@ import { describe, extract } from './osc1337.ts'
 
 type Block = { type: string; [field: string]: unknown }
 
-/** Cut every inline image out of one string; the same string comes back when there is none. */
-export function strip(text: string): string {
+/**
+ * Cut every inline image out of one string; the same string comes back when there is none.
+ *
+ * `kept` is the key under which the helper's `stash` keeps the images: each note
+ * carries it, so the row, drawn from this text, finds its pictures again.
+ */
+export function strip(text: string, kept?: string): string {
+  const note = kept === undefined ? PREVIEW : `${PREVIEW}; kept as ${kept}`
+
   // A download (inline=0) is never drawn: its note says so, and is left as it is.
-  return extract(text, image => (image.isInline ? describe(image).replace(/]$/, `, data left out; ${PREVIEW}]`) : describe(image)), SHOWN_CUT).text
+  return extract(text, image => (image.isInline ? describe(image).replace(/]$/, `, data left out; ${note}]`) : describe(image)), SHOWN_CUT).text
+}
+
+const KEPT = /; kept as ([0-9a-f]{16})\]/g
+
+/** The stash keys that the notes of a stripped text carry, each once. */
+export function keptKeys(text: string): string[] {
+  return [...new Set([...text.matchAll(KEPT)].map(match => match[1] as string))]
+}
+
+/** Each text of a tool result's content: the strings that `stripBlocks` rewrites. */
+export function blockTexts(content: readonly Block[]): string[] {
+  return content.flatMap(block => {
+    if (block.type !== 'tool_result') {
+      return []
+    }
+
+    const inner = block.content
+
+    if (typeof inner === 'string') {
+      return [inner]
+    }
+
+    return Array.isArray(inner)
+      ? (inner as Block[]).flatMap(part => (part.type === 'text' && typeof part.text === 'string' ? [part.text] : []))
+      : []
+  })
 }
 
 // What the model is told the user sees. The note is written before any draw, and
@@ -22,7 +55,7 @@ export const SHOWN_CUT = `[inline image data left out here; ${PREVIEW}]`
  * Returns the same array when there is nothing to cut, so a caller can tell
  * that no rewrite is needed.
  */
-export function stripBlocks(content: readonly Block[]): readonly Block[] {
+export function stripBlocks(content: readonly Block[], keyOf: (text: string) => string | undefined = () => undefined): readonly Block[] {
   let changed = false
 
   const next = content.map((block): Block => {
@@ -33,7 +66,7 @@ export function stripBlocks(content: readonly Block[]): readonly Block[] {
     const inner = block.content
 
     if (typeof inner === 'string') {
-      const text = strip(inner)
+      const text = strip(inner, keyOf(inner))
       changed ||= text !== inner
 
       return text === inner ? block : { ...block, content: text }
@@ -45,7 +78,7 @@ export function stripBlocks(content: readonly Block[]): readonly Block[] {
           return part
         }
 
-        const text = strip(part.text)
+        const text = strip(part.text, keyOf(part.text))
         changed ||= text !== part.text
 
         return text === part.text ? part : { ...part, text }

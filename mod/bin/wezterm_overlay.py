@@ -6,7 +6,7 @@ Python API. The `Watcher` there decides what to draw and when; this file gives
 it a WezTerm pane to read and write:
 
 - It reads the screen from a file that `mod/wezterm/inline_images.lua` writes
-  from inside WezTerm (`pane:get_lines_as_text`) while this daemon asks for it.
+  from inside WezTerm (row by row) while this daemon asks for it.
   Not `wezterm cli get-text`: that sends every image in the pane with the text,
   and polling it stalled WezTerm.
 - It cannot write the image to the pane's tty: those bytes mix with Claude
@@ -17,6 +17,11 @@ it a WezTerm pane to read and write:
   Without that file in the config the overlay does not run. WezTerm draws the
   iTerm2 protocol, but only a single `File=` sequence: it ignores
   `MultipartFile`.
+- Each image goes with the screen rows it was placed against. The WezTerm side
+  reads those rows again in the step that draws it, and drops an image whose
+  rows changed: so an image is drawn as soon as its box shows, with no wait for
+  the screen to stand still. (A WezTerm side too old to check gets the bare
+  sequence, and the waits.)
 - The screen text does not say which cells show an image: WezTerm draws an image
   over the text that is in its cells. So before the image goes down, the cells
   under it are erased. A blank cell where this daemon drew is an image cell;
@@ -53,7 +58,9 @@ ALIVE_SECONDS = 10  # the WezTerm side wrote its heartbeat this recently: it is 
 HELLO_SECONDS = 6  # how long to wait for that heartbeat at the start
 PENDING_SECONDS = 5  # an image not picked up by then is given up on
 WATCH_REFRESH_SECONDS = 3  # how often to tell the WezTerm side the pane is still watched
-POLL_SECONDS = 0.1  # between checks of the screen file
+POLL_SECONDS = 0.1  # between checks of the screen file (a stat), as often as the WezTerm tick
+VERSION_SECONDS = 2  # how often to read the WezTerm side's version again
+CHECKS_VERSION = 2  # the WezTerm side checks the rows under an image just before it draws it
 INBOX = os.environ.get("INLINE_IMAGES_WEZTERM_INBOX") or os.path.join(
     os.path.expanduser("~"), ".local", "state", "inline-images", "wezterm"
 )
@@ -78,7 +85,39 @@ def is_alive(path=INBOX, now=None):
         return False
 
 
-def post(path, pane_id, number, data):
+def side_version(path=INBOX):
+    """The version the WezTerm side wrote after its heartbeat: 1 for one that wrote none."""
+    try:
+        with open(os.path.join(path, "alive")) as handle:
+            fields = handle.read().split()
+    except OSError:
+        return 1
+
+    try:
+        return int(fields[1]) if len(fields) > 1 else 1
+    except ValueError:
+        return 1
+
+
+class Post:
+    """An image to draw, and the screen rows it was placed against: (row, text) pairs.
+
+    A WezTerm side of version 2 reads those rows again just before it draws, in
+    the same step, and drops the image when one differs: the screen moved since
+    this daemon read it. So no wait for a quiet screen is needed to keep an image
+    off the wrong rows.
+    """
+
+    def __init__(self, data, expect):
+        self.data = data
+        self.expect = expect
+
+    def encode(self):
+        head = "%d\n" % len(self.expect) + "".join("%d\t%s\n" % (row, text) for row, text in self.expect)
+        return head.encode("utf-8") + self.data
+
+
+def post(path, pane_id, number, data, extension="osc"):
     """Put one sequence in the inbox for a pane, whole: the reader never sees half a file."""
     descriptor, temporary = tempfile.mkstemp(dir=path, prefix=".", suffix=".part")
 
@@ -86,7 +125,7 @@ def post(path, pane_id, number, data):
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
 
-        final = os.path.join(path, "%s-%016d.osc" % (pane_id, number))
+        final = os.path.join(path, "%s-%016d.%s" % (pane_id, number, extension))
         os.replace(temporary, final)
         return final
     except BaseException:
@@ -214,6 +253,7 @@ class Pane:
         self.sequence = None
         self.stamp = None  # (mtime_ns, size) of the screen file last read
         self.watched_at = 0.0
+        self.checks = False  # the WezTerm side checks the rows before it draws (version 2)
 
     @property
     def screen_path(self):
@@ -252,10 +292,23 @@ class Pane:
 
         return Contents(self.text or "", self.grid_size.height, self.drawn)
 
+    def expect(self, row, rows):
+        """The rows an image goes on, as this daemon last read them."""
+        lines = (self.text or "").split("\n")
+
+        return [(index, lines[index] if index < len(lines) else "") for index in range(row, row + rows)]
+
     async def async_inject(self, data):
         self.posted += 1
         number = int(time.time() * 1000) * 1000 + self.posted % 1000
-        path = await asyncio.get_running_loop().run_in_executor(None, post, self.inbox, self.pane_id, number, data)
+
+        if isinstance(data, Post):
+            # A WezTerm side that cannot check rows would draw the header as text.
+            data, extension = (data.encode(), "draw") if self.checks else (data.data, "osc")
+        else:
+            extension = "osc"
+
+        path = await asyncio.get_running_loop().run_in_executor(None, post, self.inbox, self.pane_id, number, data, extension)
         self.pending.append((path, time.monotonic()))
 
     def waiting(self):
@@ -286,6 +339,10 @@ def sequence(row, column, columns, rows, data):
 
 
 class WeztermWatcher(Watcher):
+    def wait_needed(self, now, since):
+        # The WezTerm side checks the rows just before it draws: draw at once.
+        return 0 if self.session.checks else Watcher.wait_needed(self, now, since)
+
     # An image posted in this look is not on the screen yet: the rest of the look would
     # read the box glyphs it replaces and draw it again.
     async def check(self, placement, screen, boxes, above):
@@ -307,7 +364,7 @@ class WeztermWatcher(Watcher):
         drawn.append((row, column, rows, columns))
         del drawn[:-MAX_DRAWN]
 
-        return sequence(row, column, columns, rows, data)
+        return Post(sequence(row, column, columns, rows, data), self.session.expect(row, rows))
 
 
 async def watch(pane, parent):
@@ -353,6 +410,7 @@ async def watch(pane, parent):
     last_look = 0.0
     last_sequence = None
     stale = False
+    version_at = -VERSION_SECONDS
 
     while os.getppid() == parent:
         await asyncio.sleep(POLL_SECONDS)
@@ -360,6 +418,9 @@ async def watch(pane, parent):
         try:
             pane.watch()
             pane.read_screen()
+            if time.monotonic() - version_at >= VERSION_SECONDS:
+                pane.checks = side_version(pane.inbox) >= CHECKS_VERSION
+                version_at = time.monotonic()
         except Exception as problem:
             debug("read failed: %s" % problem)
             continue

@@ -387,6 +387,16 @@ describe('a row drawn from the stripped output', () => {
     expect(helper.calls.filter(([command]) => command === 'scan')).toEqual([['scan', '/tmp/out.txt']])
   })
 
+  test('kept images that are gone are not asked for again at every draw', async ($, on) => {
+    mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
+    const helper = world(on, { fail: command => (command === 'scan' ? 'the saved output is missing or too large' : undefined) })
+    engineRow(on)
+    await mountRow($, bash(note('fedcba9876543210')))
+    await $.ui.mount({ plugin: 'inline-images', surface: 'terminal', component: 'ToolResult', props: bash(note('fedcba9876543210')), requestId: 'row-2', viewport: VIEWPORT })
+
+    expect(helper.calls.filter(([command]) => command === 'scan')).toHaveLength(1)
+  })
+
   test('a note without a key, from an older session, draws nothing and costs nothing', async ($, on) => {
     const helper = world(on)
     engineRow(on)

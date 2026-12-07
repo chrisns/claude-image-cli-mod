@@ -58,7 +58,8 @@ ALIVE_SECONDS = 10  # the WezTerm side wrote its heartbeat this recently: it is 
 HELLO_SECONDS = 6  # how long to wait for that heartbeat at the start
 PENDING_SECONDS = 5  # an image not picked up by then is given up on
 WATCH_REFRESH_SECONDS = 3  # how often to tell the WezTerm side the pane is still watched
-POLL_SECONDS = 0.02  # between checks of the screen file: a stat, so this costs nothing
+POLL_SECONDS = 0.1  # between checks of the screen file (a stat), as often as the WezTerm tick
+VERSION_SECONDS = 2  # how often to read the WezTerm side's version again
 CHECKS_VERSION = 2  # the WezTerm side checks the rows under an image just before it draws it
 INBOX = os.environ.get("INLINE_IMAGES_WEZTERM_INBOX") or os.path.join(
     os.path.expanduser("~"), ".local", "state", "inline-images", "wezterm"
@@ -409,6 +410,7 @@ async def watch(pane, parent):
     last_look = 0.0
     last_sequence = None
     stale = False
+    version_at = -VERSION_SECONDS
 
     while os.getppid() == parent:
         await asyncio.sleep(POLL_SECONDS)
@@ -416,7 +418,9 @@ async def watch(pane, parent):
         try:
             pane.watch()
             pane.read_screen()
-            pane.checks = side_version(pane.inbox) >= CHECKS_VERSION
+            if time.monotonic() - version_at >= VERSION_SECONDS:
+                pane.checks = side_version(pane.inbox) >= CHECKS_VERSION
+                version_at = time.monotonic()
         except Exception as problem:
             debug("read failed: %s" % problem)
             continue

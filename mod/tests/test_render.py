@@ -328,6 +328,20 @@ class Cases:
         self.assertEqual(code, 0, reply)
         self.assertEqual([(image["width"], image["args"]) for image in reply["images"]], [(10, "inline=1;name=YS5wbmc=")])
 
+    def test_a_prune_keeps_stashed_images_longer_than_the_rest(self):
+        folder = tempfile.mkdtemp(dir=WORK.name)
+        os.makedirs(os.path.join(folder, "stash"))
+        old = time.time() - 3 * 24 * 60 * 60
+
+        for name in ("picture.png", os.path.join("stash", "0123456789abcdef.seq")):
+            path = os.path.join(folder, name)
+            open(path, "w").close()
+            os.utime(path, (old, old))
+
+        render.prune(folder)
+        self.assertFalse(os.path.exists(os.path.join(folder, "picture.png")))
+        self.assertTrue(os.path.exists(os.path.join(folder, "stash", "0123456789abcdef.seq")))
+
     def test_stash_of_a_text_without_images_keeps_nothing(self):
         code, kept = self.helper("stash", stdin="plain output")
         self.assertEqual((code, kept["key"]), (0, None))

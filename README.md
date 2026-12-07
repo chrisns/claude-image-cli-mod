@@ -185,7 +185,7 @@ Change the options in the config menu of Claude Code, or under `pluginConfigs` i
 6. A `prompt.compose` hook adds a short guide to Claude's system prompt: a ```` ```mermaid ```` block becomes a picture, and this is the Wardley map syntax. `render.py mermaid` draws each block with `mmdc` and caches the picture by its source.
 7. When Claude calls `show_model`, `render.py model` draws the four views with [`mod/bin/model3d.py`](mod/bin/model3d.py). The tool returns the picture to Claude, and the row draws it like any other image.
 8. A `session.append` hook removes the image data from what the model reads. From Claude Code 2.1.337 the transcript, and the row on screen, keep only that stripped text. So the hook first has `render.py stash` keep the image sequences (nothing else of the output) in the cache, and each note names their key. The row draws the pictures from there, also after a resume, until the cache prunes them a day after their last use.
-9. The helper's answers for a box are cached, so a row drawn again starts no process. Claude Code kills a render hook's process when it draws the row again; a helper run that dies that way runs once more from a timer, and the row is drawn again when it ends.
+9. The helper's answers for a box are cached for a few minutes, so a row drawn again starts no process. Claude Code kills a render hook's process when it draws the row again, and while a reply streams in that happens many times a second.
 
 ### Real pixels in iTerm2
 

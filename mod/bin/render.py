@@ -77,6 +77,9 @@ except ImportError:  # pragma: no cover - depends on the machine
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_AGE_SECONDS = 24 * 60 * 60
+# The images of tool outputs that `stash` kept: a resumed session draws its pictures from
+# them, and sessions are resumed days later. Each draw touches the file it read.
+STASH_AGE_SECONDS = 14 * 24 * 60 * 60
 CACHE_VARIABLE = "INLINE_IMAGES_CACHE"
 
 # Quadrant block glyphs. The index is a bitmask of the sub-pixels that take the
@@ -201,14 +204,18 @@ def prune(directory):
 
     lstat, so a link is judged by its own age and what it points to is never touched.
     """
-    cutoff = time.time() - MAX_AGE_SECONDS
+    now = time.time()
+    cutoff = now - MAX_AGE_SECONDS
+    stash = os.path.join(directory, "stash")
 
     for folder, _, names in os.walk(directory, topdown=False, followlinks=False):
+        limit = now - STASH_AGE_SECONDS if folder == stash else cutoff
+
         for name in names:
             path = os.path.join(folder, name)
 
             try:
-                if os.lstat(path).st_mtime < cutoff:
+                if os.lstat(path).st_mtime < limit:
                     os.remove(path)
             except OSError:
                 pass  # gone already: another process pruned it

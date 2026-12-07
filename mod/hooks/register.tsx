@@ -298,38 +298,42 @@ function play($: EngineInterface, requestId: string, key: string, frames: Frame[
   $.clock.after(frames[0]?.duration ?? 100, step)
 }
 
-/**
- * Run the helper. A process that a hook starts is killed when the hook is aborted,
- * and Claude Code aborts a row's render hook each time it draws the row again:
- * while a reply streams in, many times a second. A box that took longer than that
- * to render was started again and again, and drawn only once the screen went
- * still. So a run that was killed runs once more from a timer, which lets it finish,
- * and the row is drawn again with its answer (the callers cache it).
- */
-async function runHelper($: EngineInterface, argv: string[], init: { stdin?: string; timeoutMs: number }) {
-  try {
-    return await $.process.run(argv, init)
-  } catch {
-    const ran = await new Promise<Awaited<ReturnType<EngineInterface['process']['run']>>>((resolve, reject) => {
-      $.clock.after(0, () => $.process.run(argv, init).then(resolve, reject))
-    })
-
-    $.ui.invalidate('ui.render')
-    return ran
-  }
-}
-
 // The helper's answers for a box (its cells, its PNG, its frames), by the arguments:
-// a row is drawn again many times, and each answer is the same.
-const boxes = new Lru<string, Promise<unknown>>(64)
+// a row is drawn again many times, and each answer is the same. Claude Code also
+// kills a render hook's process when it draws the row again before the process
+// ends: while a reply streams in, a box that took longer than that was started
+// again and again. Cached, a redraw starts no process at all. For a few minutes
+// only: an answer names files in the cache (the PNG, the overlay's record), and the
+// cache prunes what nobody touched for a day. Asking again touches them.
+const boxes = new Lru<string, { at: number; answer: Promise<unknown> }>(64)
+const BOX_MS = 10 * 60 * 1000
+// Stash keys whose images are gone (pruned, or a note that only looks like one), and
+// when: not asked for again at every draw.
+const missingStashes = new Lru<string, number>(200)
+const MISSING_STASH_MS = 10 * 60 * 1000
 
 /** The images of a saved output, read once until a picture of it fails. */
 function scanSaved($: EngineInterface, options: Options, saved: string): Promise<Scanned> {
-  return remember(scans, saved, async () => {
-    const target = saved.startsWith(STASH) ? ['--stash', saved.slice(STASH.length)] : [saved]
-    const ran = await runHelper($, [options.python, options.helper, 'scan', ...target], { timeoutMs: 60000 })
+  const isStash = saved.startsWith(STASH)
+  const missing = isStash ? missingStashes.get(saved) : undefined
 
-    return parseReply<Scanned>(ran.stdout, ran.stderr, ran.exitCode)
+  if (missing !== undefined && Date.now() - missing < MISSING_STASH_MS) {
+    return Promise.reject(new Error('the kept images are gone'))
+  }
+
+  return remember(scans, saved, async () => {
+    const target = isStash ? ['--stash', saved.slice(STASH.length)] : [saved]
+    const ran = await $.process.run([options.python, options.helper, 'scan', ...target], { timeoutMs: 60000 })
+
+    try {
+      return parseReply<Scanned>(ran.stdout, ran.stderr, ran.exitCode)
+    } catch (problem) {
+      if (isStash) {
+        missingStashes.set(saved, Date.now())
+      }
+
+      throw problem
+    }
   })
 }
 
@@ -348,11 +352,24 @@ async function previews($: EngineInterface, e: RenderInput, settings: Settings, 
   const startedAt = await $.clock.now()
 
   const run = async <T,>(args: string[], stdin?: string): Promise<T> => {
-    const ran = await runHelper($, [options.python, options.helper, ...args], { stdin, timeoutMs: 60000 })
+    const ran = await $.process.run([options.python, options.helper, ...args], { stdin, timeoutMs: 60000 })
 
     return parseReply<T>(ran.stdout, ran.stderr, ran.exitCode)
   }
-  const boxAnswer = <T,>(args: string[]): Promise<T> => remember(boxes, JSON.stringify(args), () => run<T>(args)) as Promise<T>
+  const boxAnswer = <T,>(args: string[]): Promise<T> => {
+    const key = JSON.stringify(args)
+    const found = boxes.get(key)
+
+    if (found !== undefined && Date.now() - found.at < BOX_MS) {
+      return found.answer as Promise<T>
+    }
+
+    const answer = run<T>(args)
+    boxes.set(key, { at: Date.now(), answer })
+    answer.catch(() => boxes.delete(key))
+
+    return answer
+  }
 
   const found: Pic[] = []
   // Models still being drawn: a line each, and the row is drawn again when they are ready.

@@ -197,6 +197,18 @@ describe('a Bash result that printed an image', () => {
     expect(helper.calls.filter(([command]) => command === 'inspect')).toHaveLength(2)
   })
 
+  test('a cell size check killed by a redraw is asked again at the next draw', async ($, on) => {
+    mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
+    let killed = 0
+    const helper = world(on, { fail: command => (command === 'cell' && killed++ === 0 ? '$.process.run(python3) aborted' : undefined) })
+    engineRow(on)
+    await mountRow($, bash(image()))
+    await $.ui.mount({ plugin: 'inline-images', surface: 'terminal', component: 'ToolResult', props: bash(image()), requestId: 'row-2', viewport: VIEWPORT })
+    await $.ui.mount({ plugin: 'inline-images', surface: 'terminal', component: 'ToolResult', props: bash(image()), requestId: 'row-3', viewport: VIEWPORT })
+
+    expect(helper.calls.filter(([command]) => command === 'cell')).toHaveLength(2)
+  })
+
   test('a slow draw that fails asks for one more draw, not an endless loop of them', async ($, on) => {
     mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
     // Two tries of 450 ms: slower than the 800 ms that asks for a redraw.
@@ -677,12 +689,18 @@ describe('Mermaid diagrams in replies', () => {
   const reply = (text: string) => ({ text, isFirstOfReply: true })
   const mountReply = ($: any, text: string, surface = 'terminal', requestId = 'msg-1') =>
     $.ui.mount({ plugin: 'inline-images', surface, component: 'AssistantMessage', props: reply(text), requestId, viewport: VIEWPORT })
+  // Mounted, then the diagrams rendered from a timer and the row drawn again.
+  const mountDrawn = async ($: any, helper: { clock: { advance: (ms: number) => Promise<void> } }, text: string, requestId = 'msg-1') => {
+    const ui = await mountReply($, text, 'terminal', requestId)
+    await helper.clock.advance(1)
+    return ui
+  }
 
   test('a complete diagram is drawn in its place, between the texts', async ($, on) => {
     mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
     const helper = world(on)
     const rows = engineRow(on)
-    const ui = await mountReply($, 'Before.\n```mermaid\nflowchart LR\n  A --> B\n```\nAfter.')
+    const ui = await mountDrawn($, helper, 'Before.\n```mermaid\nflowchart LR\n  A --> B\n```\nAfter.')
 
     // A reply's row paints no Raster: the cells come as runs of coloured text.
     expect(await ui.find({ type: 'Raster' })).toBeUndefined()
@@ -697,9 +715,9 @@ describe('Mermaid diagrams in replies', () => {
 
   test('a diagram that will not draw shows its source and the reason', async ($, on) => {
     mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
-    world(on, { fail: command => (command === 'mermaid' ? 'Mermaid: syntax error in this flowchart diagram' : undefined) })
+    const helper = world(on, { fail: command => (command === 'mermaid' ? 'Mermaid: syntax error in this flowchart diagram' : undefined) })
     engineRow(on)
-    const ui = await mountReply($, '```mermaid\nflowchart LR\n  A -->\n```')
+    const ui = await mountDrawn($, helper, '```mermaid\nflowchart LR\n  A -->\n```')
 
     expect((await ui.find({ type: 'Markdown' }))?.props.text).toContain('A -->')
     expect((await ui.find({ type: 'Text', text: /not drawn: Mermaid: syntax error/ })) !== undefined).toBe(true)
@@ -710,7 +728,7 @@ describe('Mermaid diagrams in replies', () => {
     const helper = world(on, { fail: command => (command === 'mermaid' ? 'Mermaid: syntax error' : undefined) })
     engineRow(on)
     const text = '```mermaid\nflowchart LR\n  A -->\n```'
-    await mountReply($, text, 'terminal', 'msg-1')
+    await mountDrawn($, helper, text, 'msg-1')
     await mountReply($, text, 'terminal', 'msg-2')
     const ui = await mountReply($, text, 'terminal', 'msg-3')
 
@@ -720,10 +738,10 @@ describe('Mermaid diagrams in replies', () => {
 
   test('the same diagram twice in one reply is drawn twice, each with its own click layer', async ($, on) => {
     mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
-    world(on)
+    const helper = world(on)
     engineRow(on)
     const block = '```mermaid\nflowchart LR\n  A --> B\n```'
-    const ui = await mountReply($, `${block}\nAgain:\n${block}`)
+    const ui = await mountDrawn($, helper, `${block}\nAgain:\n${block}`)
     const layers = await ui.findAll({ type: 'Client' })
 
     expect(await ui.findAll({ type: 'Link' })).toHaveLength(2)
@@ -732,10 +750,10 @@ describe('Mermaid diagrams in replies', () => {
 
   test('past 16 diagrams in one reply, the rest stay as their source', async ($, on) => {
     mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
-    world(on)
+    const helper = world(on)
     engineRow(on)
     const blocks = Array.from({ length: 18 }, (_, index) => `\`\`\`mermaid\nflowchart LR\n  A${index} --> B\n\`\`\``)
-    const ui = await mountReply($, blocks.join('\n'))
+    const ui = await mountDrawn($, helper, blocks.join('\n'))
     const texts = (await ui.findAll({ type: 'Markdown' })).map((markdown: { props: { text: string } }) => markdown.props.text).join('\n')
 
     expect(await ui.findAll({ type: 'Link' })).toHaveLength(16)
@@ -745,7 +763,21 @@ describe('Mermaid diagrams in replies', () => {
     expect((await ui.find({ type: 'Text', text: /not shown/ })) === undefined).toBe(true)
   })
 
-  test('a diagram still being written is left to the engine', async ($, on) => {
+    test('a render killed by a redraw is not a failure: the next draw renders it', async ($, on) => {
+    mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
+    let killed = 0
+    const helper = world(on, { fail: command => (command === 'mermaid' && killed++ === 0 ? '$.process.run(python3) aborted' : undefined) })
+    engineRow(on)
+    const text = '```mermaid\nflowchart LR\n  A --> B\n```'
+    await mountDrawn($, helper, text, 'msg-1')
+    const ui = await mountDrawn($, helper, text, 'msg-2')
+
+    expect(helper.calls.filter(([command]) => command === 'mermaid')).toHaveLength(2)
+    expect(await ui.find({ type: 'Text', text: /not drawn/ })).toBeUndefined()
+    expect((await ui.find({ type: 'Link' }))?.text).toContain('flowchart diagram')
+  })
+
+test('a diagram still being written is left to the engine', async ($, on) => {
     const helper = world(on)
     engineRow(on)
     const ui = await mountReply($, 'Drawing:\n```mermaid\nflowchart LR')

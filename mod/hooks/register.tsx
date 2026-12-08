@@ -535,10 +535,19 @@ async function previews($: EngineInterface, e: RenderInput, settings: Settings, 
   let cell = cellSizes.get(columns)
 
   if (cell === undefined) {
+    // A run killed by a redraw says nothing about the terminal: this draw guesses,
+    // and the next one asks again.
+    let isKilled = false
     cell = await run<{ width: number | null; height: number | null }>(['cell'])
       .then((size): Cell => (size.width && size.height ? { width: size.width, height: size.height } : DEFAULT_CELL))
-      .catch(() => DEFAULT_CELL)
-    cellSizes.set(columns, cell)
+      .catch(problem => {
+        isKilled = /aborted/i.test(reasonOf(problem))
+        return DEFAULT_CELL
+      })
+
+    if (!isKilled) {
+      cellSizes.set(columns, cell)
+    }
   }
 
   const program = await $.env.get('TERM_PROGRAM')

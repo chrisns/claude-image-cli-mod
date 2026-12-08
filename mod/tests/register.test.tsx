@@ -197,6 +197,18 @@ describe('a Bash result that printed an image', () => {
     expect(helper.calls.filter(([command]) => command === 'inspect')).toHaveLength(2)
   })
 
+  test('a cell size check killed by a redraw is asked again at the next draw', async ($, on) => {
+    mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
+    let killed = 0
+    const helper = world(on, { fail: command => (command === 'cell' && killed++ === 0 ? '$.process.run(python3) aborted' : undefined) })
+    engineRow(on)
+    await mountRow($, bash(image()))
+    await $.ui.mount({ plugin: 'inline-images', surface: 'terminal', component: 'ToolResult', props: bash(image()), requestId: 'row-2', viewport: VIEWPORT })
+    await $.ui.mount({ plugin: 'inline-images', surface: 'terminal', component: 'ToolResult', props: bash(image()), requestId: 'row-3', viewport: VIEWPORT })
+
+    expect(helper.calls.filter(([command]) => command === 'cell')).toHaveLength(2)
+  })
+
   test('a slow draw that fails asks for one more draw, not an endless loop of them', async ($, on) => {
     mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
     // Two tries of 450 ms: slower than the 800 ms that asks for a redraw.

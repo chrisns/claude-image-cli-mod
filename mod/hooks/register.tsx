@@ -148,6 +148,7 @@ const readyDiagrams = new Lru<string, true>(200)
 // Why a diagram would not draw. The same source fails the same way, and each
 // try starts a browser: it is tried once, and every redraw shows this reason.
 const diagramErrors = new Lru<string, string>(200)
+const startedDiagrams = new Set<string>()
 
 // The rows whose slow draw asked to be drawn again, by what they draw. One more
 // draw each: a draw that is slow every time (a helper that fails slowly) would
@@ -187,7 +188,12 @@ function drawDiagram($: EngineInterface, options: Options, source: string): Prom
 
       return parseReply<Inspected>(ran.stdout, ran.stderr, ran.exitCode)
     } catch (problem) {
-      diagramErrors.set(key, reasonOf(problem))
+      // An abort (a redraw ending the hook, the session ending) says nothing about
+      // the diagram: tried again next time.
+      if (!/aborted/i.test(reasonOf(problem))) {
+        diagramErrors.set(key, reasonOf(problem))
+      }
+
       throw problem
     }
   })
@@ -774,13 +780,30 @@ export const register: Register = (on, settings) => {
     for (const source of new Set(pending)) {
       const key = diagramKey(options.mermaidTheme, source)
 
-      // A failure is drawn too: the source and the reason, by previews.
-      void drawDiagram($, options, source)
-        .catch(() => undefined)
-        .finally(() => {
-          readyDiagrams.set(key, true)
-          $.ui.invalidate('ui.render')
-        })
+      // From a timer, as for models: a process the render hook starts is killed when
+      // the row is drawn again, which a streaming reply does many times a second.
+      // A failure is drawn too (the source and the reason, by previews), but an
+      // abort is not a failure: the next draw starts it again.
+      if (startedDiagrams.has(key)) {
+        continue
+      }
+
+      startedDiagrams.add(key)
+      $.clock.after(0, () => {
+        void drawDiagram($, options, source)
+          .then(
+            () => readyDiagrams.set(key, true),
+            problem => {
+              if (!/aborted/i.test(reasonOf(problem))) {
+                readyDiagrams.set(key, true)
+              }
+            },
+          )
+          .finally(() => {
+            startedDiagrams.delete(key)
+            $.ui.invalidate('ui.render')
+          })
+      })
     }
 
     // The ready diagrams in one call: one click layer key each, so a diagram
